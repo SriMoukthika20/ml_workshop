@@ -1,0 +1,203 @@
+"""
+Pharmacy Frame Board — Gradio app (voice + rule-based)
+Save as pharmacy_board.py and run: python pharmacy_board.py
+
+Optional libraries (for best experience):
+  pip install gradio SpeechRecognition pyttsx3 soundfile
+
+Notes:
+- SpeechRecognition uses Google's free recognizer (requires internet).
+- pyttsx3 gives offline TTS (may vary by OS). Both are optional.
+"""
+
+import re
+import os
+import tempfile
+import gradio as gr
+
+# Optional features
+try:
+    import speech_recognition as sr
+    SR_AVAILABLE = True
+except Exception:
+    SR_AVAILABLE = False
+
+try:
+    import pyttsx3
+    TTS_AVAILABLE = True
+    tts_engine = pyttsx3.init()
+    tts_engine.setProperty("rate", 160)
+except Exception:
+    TTS_AVAILABLE = False
+
+# --- Sample medicines database (rule-based) ---
+MED_DB = {
+    "paracetamol": {
+        "price": "₹30 (10 tablets of 500mg)",
+        "uses": "Fever, mild to moderate pain (headache, toothache).",
+        "about": "Paracetamol is an analgesic and antipyretic. Avoid exceeding 4g/day for adults.",
+        "precautions": "Avoid heavy alcohol use; check for liver disease."
+    },
+    "amoxicillin": {
+        "price": "₹60 (15 capsules 500mg)",
+        "uses": "Bacterial infections — respiratory, ear, throat, urinary (as prescribed).",
+        "about": "A broad-spectrum penicillin antibiotic. Complete prescribed course.",
+        "precautions": "Not for those with penicillin allergy. May cause GI upset."
+    },
+    "ibuprofen": {
+        "price": "₹45 (10 tablets 400mg)",
+        "uses": "Pain, inflammation, menstrual cramps, fever.",
+        "about": "NSAID that reduces pain and inflammation. Use lowest effective dose.",
+        "precautions": "Avoid if peptic ulcer disease or uncontrolled hypertension."
+    },
+    "cetirizine": {
+        "price": "₹35 (10 tablets 10mg)",
+        "uses": "Allergic rhinitis, hives, itch.",
+        "about": "Second-generation antihistamine; less sedating for many people.",
+        "precautions": "May cause drowsiness in some people."
+    },
+    "metformin": {
+        "price": "₹120 (30 tablets 500mg)",
+        "uses": "Type 2 diabetes mellitus — helps control blood sugar.",
+        "about": "First-line oral antidiabetic; combined with diet and exercise.",
+        "precautions": "Can cause GI upset; contraindicated in severe renal impairment."
+    }
+}
+
+# Helper functions
+def find_medicine_names(text):
+    found = []
+    text_lower = text.lower()
+    for name in MED_DB.keys():
+        if re.search(r"\b" + re.escape(name) + r"\b", text_lower):
+            found.append(name)
+    return found
+
+def list_all_medicines():
+    return "\n".join(f"- {name.title()}: {MED_DB[name]['price']}" for name in MED_DB)
+
+def rule_based_response(user_text):
+    user_text = (user_text or "").strip()
+    if user_text == "":
+        return "Please type a medicine name or ask like 'price of paracetamol' or 'uses of amoxicillin'."
+
+    if re.search(r"\b(list|show|all)\b.*\b(medicine|medicines|drugs)\b", user_text, re.I):
+        return "Available medicines:\n" + list_all_medicines()
+    if re.search(r"\b(help|how to use|commands)\b", user_text, re.I):
+        return ("Commands:\n"
+                "- 'price of <medicine>'\n"
+                "- 'uses of <medicine>'\n"
+                "- 'about <medicine>'\n"
+                "- 'precautions <medicine>'\n"
+                "- 'list medicines'")
+
+    meds = find_medicine_names(user_text)
+    if meds:
+        for key in ["price", "uses", "about", "precautions"]:
+            if re.search(r"\b" + key + r"\b", user_text, re.I):
+                parts = [f"{m.title()} — {key.title()}: {MED_DB[m][key]}" for m in meds]
+                return "\n".join(parts)
+        # default: full card
+        cards = []
+        for m in meds:
+            d = MED_DB[m]
+            cards.append(f"=== {m.title()} ===\nPrice: {d['price']}\nUses: {d['uses']}\nAbout: {d['about']}\nPrecautions: {d['precautions']}\n")
+        return "\n".join(cards)
+
+    if re.search(r"\b(interact|interaction|take together|with)\b", user_text, re.I):
+        return ("Drug interaction checks require medical history. As a rule-based assistant I recommend: consult a pharmacist/doctor before combining medications. "
+                "If you mention two medicine names I can attempt a general flag.")
+
+    m = re.search(r"price of ([a-zA-Z0-9\s\-]+)", user_text, re.I)
+    if m:
+        name = m.group(1).strip().lower()
+        if name in MED_DB:
+            return f"{name.title()} — Price: {MED_DB[name]['price']}"
+        for med in MED_DB:
+            if name in med:
+                return f"{med.title()} — Price: {MED_DB[med]['price']}"
+        return f"Sorry, no price data for '{name}'. Try 'list medicines'."
+
+    return "Sorry, I didn't understand. Try 'price of paracetamol', 'uses of ibuprofen', or 'list medicines'."
+
+# Audio helpers
+def transcribe_audio(filepath):
+    if not SR_AVAILABLE:
+        return None, "SpeechRecognition not installed on server. Please type your query."
+    r = sr.Recognizer()
+    try:
+        with sr.AudioFile(filepath) as source:
+            audio = r.record(source)
+        text = r.recognize_google(audio)  # needs internet
+        return text, None
+    except sr.UnknownValueError:
+        return None, "Couldn't understand the audio."
+    except Exception as e:
+        return None, f"Transcription error: {e}"
+
+def synthesize_speech_to_file(text):
+    if not TTS_AVAILABLE:
+        return None
+    try:
+        fd, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd)
+        tts_engine.save_to_file(text, path)
+        tts_engine.runAndWait()
+        return path
+    except Exception as e:
+        print("TTS error:", e)
+        return None
+
+# Gradio callbacks
+def handle_text(user_text, speak_reply):
+    resp = rule_based_response(user_text)
+    audio_path = None
+    if speak_reply and TTS_AVAILABLE:
+        audio_path = synthesize_speech_to_file(resp)
+    return resp, audio_path
+
+def handle_voice(audio_file, speak_reply):
+    if audio_file is None:
+        return "No audio recorded. Try again or type your question.", None
+    # audio_file is a filepath in many Gradio setups
+    filepath = audio_file if isinstance(audio_file, str) else None
+    if filepath is None:
+        return "Could not read audio input. Please type your question.", None
+    transcribed, err = transcribe_audio(filepath)
+    if err:
+        return err, None
+    resp = rule_based_response(transcribed)
+    audio_path = None
+    if speak_reply and TTS_AVAILABLE:
+        audio_path = synthesize_speech_to_file(f"You said: {transcribed}. {resp}")
+    return f"You said: {transcribed}\n\n{resp}", audio_path
+
+# Build a simple Gradio interface (compatible with many versions)
+title = "Pharmacy Frame Board — Voice + Rule-based"
+description = "Ask for medicine price, uses, or about. Use the microphone or type. Toggle 'Speak replies' for TTS (if available)."
+
+text_input = gr.Textbox(lines=2, placeholder="e.g., 'price of paracetamol' or 'uses of ibuprofen'", label="Type your query")
+mic_input = gr.Audio(type="filepath", label="Record voice query (press record then stop)")
+
+speak_toggle = gr.Checkbox(label="Speak replies (TTS)", value=False)
+output_text = gr.Textbox(label="Response", lines=12, interactive=False)
+output_audio = gr.Audio(label="Spoken reply (if enabled)", interactive=False)
+
+iface = gr.Interface(
+    fn=lambda t, m, s, mode: handle_text(t, s) if mode == "text" else handle_voice(m, s),
+    inputs=[text_input, mic_input, speak_toggle, gr.Radio(["text", "voice"], label="Input mode", value="text")],
+    outputs=[output_text, output_audio],
+    allow_flagging="never",
+    title=title,
+    description=description,
+    examples=[
+        ["price of paracetamol", None, False, "text"],
+        ["", None, False, "voice"],
+        ["uses of metformin", None, True, "text"],
+    ],
+)
+
+if __name__ == "__main__":
+    print("SpeechRecognition available:", SR_AVAILABLE)
+    print("TTS available:", TTS_AVAILABLE)
+    iface.launch(server_name="0.0.0.0", share=False)
